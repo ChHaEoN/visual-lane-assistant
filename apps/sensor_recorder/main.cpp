@@ -8,6 +8,7 @@
 #include <chrono>
 #include <csignal>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -58,6 +59,12 @@ std::string pixel_format_of(const cv::Mat& frame) {
     }
 }
 
+std::string zero_padded(long long value, int width) {
+    std::ostringstream oss;
+    oss << std::setfill('0') << std::setw(width) << value;
+    return oss.str();
+}
+
 std::string csv_escape(const std::string& value) {
     if (value.find_first_of(",\"\n") == std::string::npos) return value;
     std::string escaped = "\"";
@@ -75,6 +82,7 @@ int main(int argc, char** argv) {
     int device_index = 0;
     std::string camera_id = "cam0";
     std::string log_path = "sensor_recorder_log.csv";
+    std::string frames_dir;  // empty = frame saving disabled
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -84,9 +92,22 @@ int main(int argc, char** argv) {
             camera_id = argv[++i];
         } else if (arg == "--log" && i + 1 < argc) {
             log_path = argv[++i];
+        } else if (arg == "--save-frames" && i + 1 < argc) {
+            frames_dir = argv[++i];
         } else {
             std::cerr << "Unknown or incomplete argument: " << arg << "\n"
-                       << "Usage: sensor_recorder [--device N] [--camera-id ID] [--log PATH]\n";
+                       << "Usage: sensor_recorder [--device N] [--camera-id ID] [--log PATH] "
+                          "[--save-frames DIR]\n";
+            return 1;
+        }
+    }
+
+    if (!frames_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(frames_dir, ec);
+        if (ec) {
+            std::cerr << "Failed to create frames directory: " << frames_dir << " (" << ec.message()
+                       << ")\n";
             return 1;
         }
     }
@@ -105,7 +126,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     log << "frame_id,sensor_timestamp_utc,timestamp_source,camera_id,width,height,"
-           "pixel_format,exposure,gain,frame_validity\n";
+           "pixel_format,exposure,gain,frame_validity,frame_file\n";
 
     std::cout << "Opened device " << device_index << " via " << cap.getBackendName()
               << ". Negotiated " << cap.get(cv::CAP_PROP_FRAME_WIDTH) << "x"
@@ -130,9 +151,21 @@ int main(int argc, char** argv) {
         const double exposure = cap.get(cv::CAP_PROP_EXPOSURE);
         const double gain = cap.get(cv::CAP_PROP_GAIN);
 
+        std::string frame_file;
+        if (valid && !frames_dir.empty()) {
+            frame_file = camera_id + "_" + zero_padded(frame_id, 8) + ".jpg";
+            const std::string full_path = (std::filesystem::path(frames_dir) / frame_file).string();
+            if (!cv::imwrite(full_path, frame, {cv::IMWRITE_JPEG_QUALITY, 90})) {
+                std::cerr << "[frame " << frame_id << "] failed to write frame image: " << full_path
+                           << "\n";
+                frame_file.clear();
+            }
+        }
+
         log << frame_id << ',' << ts << ',' << "system_clock_no_hw_sync" << ','
             << csv_escape(camera_id) << ',' << width << ',' << height << ',' << pixel_format
-            << ',' << exposure << ',' << gain << ',' << (valid ? "true" : "false") << '\n';
+            << ',' << exposure << ',' << gain << ',' << (valid ? "true" : "false") << ','
+            << csv_escape(frame_file) << '\n';
 
         if (valid) {
             ++valid_count;
